@@ -211,11 +211,17 @@ body {
 }
 
 /* -------------------------------------------------------------------------
-   Event sent confirmation
+   Event sent confirmation / error
    ------------------------------------------------------------------------- */
 .event-sent-confirm {
   font-size: 0.875rem;
   color: var(--color-secondary);
+  font-weight: 500;
+}
+
+.event-send-error {
+  font-size: 0.875rem;
+  color: var(--color-danger);
   font-weight: 500;
 }
 

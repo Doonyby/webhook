@@ -1,6 +1,9 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import './App.css'
 
+// BASE_URL is the address the *server* calls when delivering events to these
+// test receivers — it bypasses the Vite proxy intentionally. UI API calls use
+// relative paths (/webhooks, /events, /status) which Vite proxies to port 3001.
 const BASE_URL = 'http://localhost:3001'
 
 const TEST_URLS = [
@@ -9,9 +12,7 @@ const TEST_URLS = [
   `${BASE_URL}/test-receiver3`,
 ]
 
-const STATUS_IDLE      = 'idle'
-const STATUS_SAVING    = 'saving'
-const STATUS_SAVED     = 'saved'
+const MAX_POLL_ATTEMPTS = 30 // 15 seconds at 500ms intervals
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -26,6 +27,10 @@ export default function App() {
   // Section 2: event sending
   const [eventStatus, setEventStatus] = useState('idle') // idle | sending | done
   const [failures, setFailures] = useState([])
+  const [sendError, setSendError] = useState(null)
+
+  // Used to cancel the stale 2-second reset if a new send starts during the window
+  const sendIdRef = useRef(0)
 
   const allRegistered = registeredCount === TEST_URLS.length
   const hasRegistered = registeredCount > 0
@@ -37,46 +42,67 @@ export default function App() {
     const nextIndex = registeredCount
     const url = TEST_URLS[nextIndex]
 
-    await fetch('/webhooks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
-    })
-
-    setRegisteredCount(c => c + 1)
-    setRegistering(false)
+    try {
+      await fetch('/webhooks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      })
+      setRegisteredCount(c => c + 1)
+    } catch (err) {
+      console.error('Failed to register webhook:', err)
+    } finally {
+      setRegistering(false)
+    }
   }
 
   async function handleSendEvent() {
+    const sendId = ++sendIdRef.current
     setEventStatus('sending')
     setFailures([])
+    setSendError(null)
 
-    const res = await fetch('/events', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'test.event',
-        data: { timestamp: new Date().toISOString() },
-      }),
-    })
+    try {
+      const res = await fetch('/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'test.event',
+          data: { timestamp: new Date().toISOString() },
+        }),
+      })
 
-    const { event_id } = await res.json()
+      const { event_id } = await res.json()
 
-    // Poll /status/:eventId until status === 'done'
-    while (true) {
-      await sleep(500)
-      const statusRes = await fetch(`/status/${event_id}`)
-      const statusData = await statusRes.json()
+      // Poll /status/:eventId until status === 'done' or we time out
+      let pollAttempts = 0
+      while (pollAttempts < MAX_POLL_ATTEMPTS) {
+        pollAttempts++
+        await sleep(500)
 
-      if (statusData.status === 'done') {
-        setFailures(statusData.failures ?? [])
-        setEventStatus('done')
+        const statusRes = await fetch(`/status/${event_id}`)
+        const statusData = await statusRes.json()
 
-        // Reset button label back to idle after a short pause
-        await sleep(2000)
-        setEventStatus('idle')
-        break
+        if (statusData.status === 'done') {
+          setFailures(statusData.failures ?? [])
+          setEventStatus('done')
+
+          // Reset button label after 2s, but only if no newer send has started
+          await sleep(2000)
+          if (sendIdRef.current === sendId) {
+            setEventStatus('idle')
+          }
+          return
+        }
       }
+
+      // Timed out waiting for delivery
+      setSendError('Delivery timed out. Check server logs.')
+      setEventStatus('idle')
+    } catch (err) {
+      console.error('Send event failed:', err)
+      setSendError('Request failed. Is the server running?')
+      setEventStatus('idle')
     }
   }
 
@@ -151,12 +177,16 @@ export default function App() {
             <p className="event-sent-confirm">Event sent &amp; delivery complete.</p>
           )}
 
+          {sendError && (
+            <p className="event-send-error">{sendError}</p>
+          )}
+
           {failures.length > 0 && (
             <div className="failure-panel">
               <h3 className="failure-panel-title">Delivery Failures</h3>
               <ul className="failure-list">
-                {failures.map((f, i) => (
-                  <li key={i} className="failure-item">
+                {failures.map((f) => (
+                  <li key={f.url} className="failure-item">
                     <span className="failure-url">{f.url}</span>
                     <span className="failure-meta">
                       {f.attempts} attempt{f.attempts !== 1 ? 's' : ''} &bull; last status{' '}

@@ -5,9 +5,9 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/webhooks': 'http://localhost:3001',
-      '/events':   'http://localhost:3001',
-      '/status':   'http://localhost:3001',
+      '/webhooks': { target: 'http://localhost:3001', changeOrigin: true },
+      '/events':   { target: 'http://localhost:3001', changeOrigin: true },
+      '/status':   { target: 'http://localhost:3001', changeOrigin: true },
     },
   },
 })

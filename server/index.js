@@ -15,19 +15,23 @@ import { randomUUID } from 'crypto'
 const app = express()
 const PORT = 3001
 
+// cors() with no options allows all origins — intentionally permissive for demo purposes
 app.use(cors())
 app.use(express.json())
 
 // ---------------------------------------------------------------------------
 // In-memory stores
+// Note: in production these would live in a database with TTL / expiry.
 // ---------------------------------------------------------------------------
 
 const webhooks = []     // { id, url, registeredAt }
 const eventQueue = []   // { event_id, type, data, enqueuedAt }
 const results = {}      // { [event_id]: { status, failures, completedAt } }
 
-// Per-event attempt counters for test-receiver2 (reset each delivery cycle)
-let receiver2Attempts = 0
+// Tracks hit counts for /test-receiver2 keyed by delivery cycle (event_id).
+// Using a Map instead of a global counter makes each cycle's attempts fully
+// independent, even if multiple cycles somehow overlap.
+const receiver2HitsByCycle = new Map()
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,7 +55,11 @@ async function deliverWithRetry(eventId, url, payload) {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Passed so test receivers can scope their behaviour to this cycle
+          'X-Delivery-Cycle': eventId,
+        },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(5000),
       })
@@ -81,46 +89,61 @@ async function deliverWithRetry(eventId, url, payload) {
 
 // ---------------------------------------------------------------------------
 // Background worker — polls eventQueue every 100ms
+// workerRunning ensures only one delivery cycle runs at a time, preventing
+// concurrent cycles from corrupting shared state or interleaving their logs.
 // ---------------------------------------------------------------------------
 
+let workerRunning = false
+
 setInterval(async () => {
-  if (eventQueue.length === 0) return
+  if (workerRunning || eventQueue.length === 0) return
+  workerRunning = true
 
   const event = eventQueue.shift()
-  const { event_id, type, data } = event
+  const { event_id, type, data, enqueuedAt } = event
 
-  results[event_id] = { status: 'processing', failures: [], completedAt: null }
-  log('WORKER', `processing event=${event_id} type=${type} queue_remaining=${eventQueue.length}`)
+  try {
+    results[event_id] = { status: 'processing', failures: [], completedAt: null }
+    log('WORKER', `processing event=${event_id} type=${type} queue_remaining=${eventQueue.length}`)
 
-  // Reset the receiver2 counter for each new delivery cycle
-  receiver2Attempts = 0
-
-  const payload = { event_id, type, data, deliveredAt: new Date().toISOString() }
-
-  const deliveryPromises = webhooks.map(({ url }) => deliverWithRetry(event_id, url, payload))
-  const settled = await Promise.allSettled(deliveryPromises)
-
-  const failures = []
-  for (const result of settled) {
-    if (result.status === 'fulfilled') {
-      const r = result.value
-      if (!r.success) {
-        failures.push({ url: r.url, attempts: r.attempts, lastStatus: r.lastStatus })
-      }
-    } else {
-      failures.push({ url: 'unknown', attempts: 0, lastStatus: null, error: result.reason?.message })
+    const payload = {
+      event_id,
+      type,
+      data,
+      enqueuedAt,
+      deliveredAt: new Date().toISOString(),
     }
-  }
 
-  results[event_id] = {
-    status: 'done',
-    failures,
-    completedAt: new Date().toISOString(),
-  }
+    const deliveryPromises = webhooks.map(({ url }) => deliverWithRetry(event_id, url, payload))
+    const settled = await Promise.allSettled(deliveryPromises)
 
-  log('WORKER', `event=${event_id} done — failures: ${failures.length}`)
-  if (failures.length > 0) {
-    failures.forEach(f => log('WORKER', `  FAILED url=${f.url} attempts=${f.attempts} lastStatus=${f.lastStatus}`))
+    // Clean up this cycle's receiver2 counter
+    receiver2HitsByCycle.delete(event_id)
+
+    const failures = []
+    for (const result of settled) {
+      if (result.status === 'fulfilled') {
+        const r = result.value
+        if (!r.success) {
+          failures.push({ url: r.url, attempts: r.attempts, lastStatus: r.lastStatus })
+        }
+      } else {
+        failures.push({ url: 'unknown', attempts: 0, lastStatus: null, error: result.reason?.message })
+      }
+    }
+
+    results[event_id] = {
+      status: 'done',
+      failures,
+      completedAt: new Date().toISOString(),
+    }
+
+    log('WORKER', `event=${event_id} done — failures: ${failures.length}`)
+    if (failures.length > 0) {
+      failures.forEach(f => log('WORKER', `  FAILED url=${f.url} attempts=${f.attempts} lastStatus=${f.lastStatus}`))
+    }
+  } finally {
+    workerRunning = false
   }
 }, 100)
 
@@ -134,6 +157,10 @@ app.post('/webhooks', (req, res) => {
 
   if (!url || typeof url !== 'string') {
     return res.status(400).json({ error: 'url is required' })
+  }
+
+  if (webhooks.some(w => w.url === url)) {
+    return res.status(409).json({ error: 'url already registered' })
   }
 
   const entry = { id: randomUUID(), url, registeredAt: new Date().toISOString() }
@@ -180,15 +207,20 @@ app.post('/test-receiver1', (req, res) => {
   res.status(200).json({ received: true, receiver: 1 })
 })
 
-// Fails on the first 2 attempts per delivery cycle, succeeds on attempt 3+
+// Fails on the first 2 attempts per delivery cycle, succeeds on attempt 3.
+// Uses X-Delivery-Cycle header to scope attempts to the specific event being
+// delivered, so concurrent or back-to-back events don't interfere.
 app.post('/test-receiver2', (req, res) => {
-  receiver2Attempts++
-  if (receiver2Attempts <= 2) {
-    log('RECEIVER2', `attempt=${receiver2Attempts} — responding 500 (simulated failure)`)
-    return res.status(500).json({ error: 'simulated failure', attempt: receiver2Attempts })
+  const cycleId = req.headers['x-delivery-cycle'] ?? 'direct'
+  const count = (receiver2HitsByCycle.get(cycleId) ?? 0) + 1
+  receiver2HitsByCycle.set(cycleId, count)
+
+  if (count <= 2) {
+    log('RECEIVER2', `cycle=${cycleId} attempt=${count} — responding 500 (simulated failure)`)
+    return res.status(500).json({ error: 'simulated failure', attempt: count })
   }
-  log('RECEIVER2', `attempt=${receiver2Attempts} — responding 200 (recovered after retries)`)
-  res.status(200).json({ received: true, receiver: 2, recoveredOnAttempt: receiver2Attempts })
+  log('RECEIVER2', `cycle=${cycleId} attempt=${count} — responding 200 (recovered after retries)`)
+  res.status(200).json({ received: true, receiver: 2, recoveredOnAttempt: count })
 })
 
 // Always fails
