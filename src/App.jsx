@@ -43,11 +43,12 @@ export default function App() {
     const url = TEST_URLS[nextIndex]
 
     try {
-      await fetch('/webhooks', {
+      const res = await fetch('/webhooks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
       })
+      if (!res.ok) throw new Error(`Server returned ${res.status}`)
       setRegisteredCount(c => c + 1)
     } catch (err) {
       console.error('Failed to register webhook:', err)
@@ -168,9 +169,9 @@ export default function App() {
           <button
             className="btn btn-secondary"
             onClick={handleSendEvent}
-            disabled={!hasRegistered || eventStatus === 'sending'}
+            disabled={!hasRegistered}
           >
-            {eventStatus === 'sending' ? 'Sending Event\u2026' : 'Send Event'}
+            Send Event
           </button>
 
           {eventStatus === 'done' && (
